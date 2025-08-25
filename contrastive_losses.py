@@ -75,6 +75,6 @@ class TemporalContrastiveLoss(nn.Module):
 
             # Aggregate the loss for the i-th reference frame
             loss_i = (loss_i * weight[i]).sum()
-            loss = loss_i + torch.log( 1 + torch.exp(self.softplus_w*loss_i) ) # softplus function
+            loss = loss + torch.log( 1 + torch.exp(self.softplus_w*loss_i) ) # softplus function
 
         return loss
