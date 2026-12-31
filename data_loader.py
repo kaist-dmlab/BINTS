@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 import os
+from collections import deque
 
 import torch
 from sklearn.preprocessing import StandardScaler
@@ -15,21 +16,46 @@ def exponential_regression_fit(n, x):
     y = np.exp(-(x-1))
     return y
 
+def _shortest_hop_distances(adjacency_matrix, max_hops):
+    """Unweighted shortest distances on the original graph (unreachable: -1)."""
+    adjacency = np.asarray(adjacency_matrix)
+    if adjacency.ndim != 2 or adjacency.shape[0] != adjacency.shape[1]:
+        raise ValueError("adjacency_matrix must be square")
+    if max_hops < 0:
+        raise ValueError("max_hops must be nonnegative")
+
+    neighbors = [np.flatnonzero(row) for row in adjacency]
+    distances = np.full(adjacency.shape, -1, dtype=np.int64)
+    for source in range(len(adjacency)):
+        distances[source, source] = 0
+        queue = deque([source])
+        while queue:
+            node = queue.popleft()
+            distance = distances[source, node]
+            if distance >= max_hops:
+                continue
+            for neighbor in neighbors[node]:
+                if distances[source, neighbor] == -1:
+                    distances[source, neighbor] = distance + 1
+                    queue.append(neighbor)
+    return distances
+
+
 def k_hop_matrix(adjacency_matrix, max_hops):
-    # Initialize the k-hop matrix with the original adjacency matrix
-    k_hop_matrix = np.array(adjacency_matrix, dtype=np.float32)
-    
-    # Raise the adjacency matrix to the power of 2 up to max_hops
-    for _ in range(2, max_hops + 1):
-        k_hop_matrix += np.linalg.matrix_power(adjacency_matrix, _) # Reachability matrix
-    
-    # Set values greater than max_hops to 0
-    k_hop_matrix[k_hop_matrix > max_hops] = 0
-    
-    # Replace the diagonal with 1s from the identity matrix
-    np.fill_diagonal(k_hop_matrix, 1)
-    
-    return k_hop_matrix
+    """Binary reachability within max_hops, including self-loops."""
+    return (_shortest_hop_distances(adjacency_matrix, max_hops) >= 0).astype(np.float32)
+
+
+def _augment_k_hop_matrix(adjacency_matrix, max_hops):
+    """Weight new connections by shortest hop distance, without modifying input."""
+    distances = _shortest_hop_distances(adjacency_matrix, max_hops)
+    result = adjacency_matrix.clone()
+    for hop in range(1, max_hops + 1):
+        new_edges = torch.as_tensor(distances == hop, device=result.device)
+        result[new_edges & (result == 0)] = exponential_regression_fit(max_hops, hop)
+    result.fill_diagonal_(1)
+    return result
+
 
 # Generated training sequences for use in the model.
 def _create_sequences(values, len_lookback, len_forecast, stride=1):
@@ -71,31 +97,48 @@ def _get_time_features(start_date, end_date):
     df_stamp = df_stamp.drop(columns=['date']).values
     return df_stamp
 
-def _make_windowing_and_loader(dataset, model, batch_size, tensor, seq_day, pred_day, test_ratio, train_ratio, cycle):
-    # Define the lookback window and forecasting window
-    lookback_window = seq_day  # Number of days to look back
-    forecasting_window = pred_day  # Number of days to forecast
-    test_start_index = len(tensor) - int(len(tensor) * test_ratio) # Assume you want to use the last 90 days for testing
+def _chronological_split(n_days, lookback, forecast, test_ratio, train_ratio):
+    """Split days first, so train and validation forecast targets are disjoint."""
+    if lookback <= 0 or forecast <= 0:
+        raise ValueError("lookback and forecast must be positive")
+    if not (0 < train_ratio < 1 and 0 < test_ratio < 1):
+        raise ValueError("train_ratio and test_ratio must be in (0, 1)")
+    test_start = n_days - int(n_days * test_ratio)
+    validation_start = int(test_start * train_ratio)
+    if (validation_start < lookback + forecast
+            or test_start - validation_start < forecast
+            or n_days - test_start < lookback + forecast):
+        raise ValueError("not enough days for disjoint training, validation and test windows")
+    # The first validation window may use previous training days as context,
+    # but its entire forecast target must be in the validation period.
+    train_size = validation_start - lookback - forecast + 1
+    val_window_start = validation_start - lookback
+    return test_start, validation_start, train_size, val_window_start
 
-    # train, test seperate
-    ts_train = tensor[:test_start_index]
-    ts_test = tensor[test_start_index:]
-    
-    ts_train = _reshape_for_normalization(ts_train)
-    ts_test = _reshape_for_normalization(ts_test)
 
+def _scale_days(tensor, test_start, validation_start, cycle):
+    """Fit normalization on training days only; retain the existing test slice."""
+    if tensor.ndim != 3 or tensor.shape[1] != cycle:
+        raise ValueError("tensor must have shape (days, cycle, features)")
     scaler = StandardScaler()
-    
-    ts_train = scaler.fit_transform(ts_train)
-    ts_test = scaler.transform(ts_test)
+    scaler.fit(_reshape_for_normalization(tensor[:validation_start]))
+    pretest = scaler.transform(_reshape_for_normalization(tensor[:test_start]))
+    test = scaler.transform(_reshape_for_normalization(tensor[test_start:]))
+    return _reshape_for_restore(pretest, cycle), _reshape_for_restore(test, cycle)
 
-    scaled_ts_train = _reshape_for_restore(ts_train, cycle)
-    scaled_ts_test = _reshape_for_restore(ts_test, cycle)
-    
+
+def _make_windowing_and_loader(dataset, model, batch_size, tensor, seq_day, pred_day, test_ratio, train_ratio, cycle):
+    lookback_window = seq_day
+    forecasting_window = pred_day
+    test_start_index, validation_start, train_size, val_window_start = _chronological_split(
+        len(tensor), lookback_window, forecasting_window, test_ratio, train_ratio
+    )
+    scaled_ts_train, scaled_ts_test = _scale_days(
+        tensor, test_start_index, validation_start, cycle
+    )
+
     ts_train_x, ts_train_y = _create_sequences(scaled_ts_train, lookback_window, forecasting_window)
-    # print("TS TrainX: ", ts_train_x.shape, "TS TrainY: ", ts_train_y.shape)
     ts_test_x, ts_test_y = _create_sequences(scaled_ts_test, lookback_window, forecasting_window)
-    # print("TS TestX: ", ts_test_x.shape, "TS TestY: ", ts_test_y.shape)
 
     ts_train_x_reshaped = ts_train_x.reshape(ts_train_x.size(0), ts_train_x.size(1)*ts_train_x.size(2), ts_train_x.size(3))
     ts_train_y_reshaped = ts_train_y.reshape(ts_train_y.size(0), ts_train_y.size(1)*ts_train_y.size(2), ts_train_y.size(3))
@@ -103,12 +146,11 @@ def _make_windowing_and_loader(dataset, model, batch_size, tensor, seq_day, pred
     ts_test_y_reshaped = ts_test_y.reshape(ts_test_y.size(0), ts_test_y.size(1)*ts_test_y.size(2), ts_test_y.size(3))
 
     # Split the data into training and validation sets
-    train_size = int(train_ratio * len(ts_train_x_reshaped))
     train_input = ts_train_x_reshaped[:train_size]
     train_target = ts_train_y_reshaped[:train_size]
     
-    val_input = ts_train_x_reshaped[train_size:]
-    val_target = ts_train_y_reshaped[train_size:]
+    val_input = ts_train_x_reshaped[val_window_start:]
+    val_target = ts_train_y_reshaped[val_window_start:]
 
     if model in ['Autoformer', 'TimesNet', 'Informer', 'Reformer']:
         if dataset == 'nyc':
@@ -136,8 +178,9 @@ def _make_windowing_and_loader(dataset, model, batch_size, tensor, seq_day, pred
 
         seq_train_mark = data_stamp[:test_start_index]
         seq_test_mark = data_stamp[test_start_index:]    
-        seq_train_mark = scaler.fit_transform(seq_train_mark)
-        seq_test_mark = scaler.transform(seq_test_mark)        
+        mark_scaler = StandardScaler().fit(seq_train_mark[:validation_start])
+        seq_train_mark = mark_scaler.transform(seq_train_mark)
+        seq_test_mark = mark_scaler.transform(seq_test_mark)
         train_x_mark, train_y_mark = _create_sequences(seq_train_mark, lookback_window, forecasting_window)
         test_x_mark, test_y_mark = _create_sequences(seq_test_mark, lookback_window, forecasting_window)
 
@@ -148,8 +191,8 @@ def _make_windowing_and_loader(dataset, model, batch_size, tensor, seq_day, pred
 
         train_input_mark = train_x_mark[:train_size]
         train_target_mark = train_y_mark[:train_size]
-        val_input_mark = train_x_mark[train_size:]
-        val_target_mark = train_y_mark[train_size:]
+        val_input_mark = train_x_mark[val_window_start:]
+        val_target_mark = train_y_mark[val_window_start:]
 
         train_dataset = TensorDataset(train_input, train_target, train_input_mark, train_target_mark)
         train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
@@ -172,42 +215,23 @@ def _make_windowing_and_loader(dataset, model, batch_size, tensor, seq_day, pred
 
 
 def _make_loader(batch_size, ts_latent_tensor, od_latent_tensor, complex_tensor, seq_day, pred_day, test_ratio, cycle, train_ratio):
-    # Define the lookback window and forecasting window
-    lookback_window = seq_day  # Number of days to look back
-    forecasting_window = pred_day  # Number of days to forecast
-    test_start_index = len(ts_latent_tensor) - int(len(ts_latent_tensor) * test_ratio)
-    
-    # train, test seperate
-    ts_train = ts_latent_tensor[:test_start_index]
-    ts_test = ts_latent_tensor[test_start_index:]
-    od_train = od_latent_tensor[:test_start_index]
-    od_test = od_latent_tensor[test_start_index:]
-    complex_train = complex_tensor[:test_start_index]
-    complex_test = complex_tensor[test_start_index:]
-    
-    ts_train = _reshape_for_normalization(ts_train)
-    ts_test = _reshape_for_normalization(ts_test)
-    od_train = _reshape_for_normalization(od_train)
-    od_test = _reshape_for_normalization(od_test)
-    complex_train = _reshape_for_normalization(complex_train)
-    complex_test = _reshape_for_normalization(complex_test)
+    lookback_window = seq_day
+    forecasting_window = pred_day
+    if not (len(ts_latent_tensor) == len(od_latent_tensor) == len(complex_tensor)):
+        raise ValueError("modalities must share the same day axis")
+    test_start_index, validation_start, train_size, val_window_start = _chronological_split(
+        len(ts_latent_tensor), lookback_window, forecasting_window, test_ratio, train_ratio
+    )
+    scaled_ts_train, scaled_ts_test = _scale_days(
+        ts_latent_tensor, test_start_index, validation_start, cycle
+    )
+    scaled_od_train, scaled_od_test = _scale_days(
+        od_latent_tensor, test_start_index, validation_start, cycle
+    )
+    scaled_complex_train, scaled_complex_test = _scale_days(
+        complex_tensor, test_start_index, validation_start, cycle
+    )
 
-    scaler = StandardScaler()
-    
-    ts_train = scaler.fit_transform(ts_train)
-    ts_test = scaler.transform(ts_test)
-    od_train = scaler.fit_transform(od_train)
-    od_test = scaler.transform(od_test)
-    complex_train = scaler.fit_transform(complex_train)
-    complex_test = scaler.transform(complex_test)    
-
-    scaled_ts_train = _reshape_for_restore(ts_train, cycle)
-    scaled_ts_test = _reshape_for_restore(ts_test, cycle)
-    scaled_od_train = _reshape_for_restore(od_train, cycle)
-    scaled_od_test = _reshape_for_restore(od_test, cycle)
-    scaled_complex_train = _reshape_for_restore(complex_train, cycle)
-    scaled_complex_test = _reshape_for_restore(complex_test, cycle)
-    
     ts_train_x, ts_train_y = _create_sequences(scaled_ts_train, lookback_window, forecasting_window)
     od_train_x, od_train_y = _create_sequences(scaled_od_train, lookback_window, forecasting_window)
     complex_train_x, complex_train_y = _create_sequences(scaled_complex_train, lookback_window, forecasting_window)
@@ -218,14 +242,13 @@ def _make_loader(batch_size, ts_latent_tensor, od_latent_tensor, complex_tensor,
 
 
     # Create Validation Dataset
-    train_size = int(train_ratio * len(complex_train_x))
     timeseries_train_x, timeseries_train_y = ts_train_x[:train_size], ts_train_y[:train_size]
     origindestin_train_x, origindestin_train_y = od_train_x[:train_size], od_train_y[:train_size]
     com_train_x, com_train_y = complex_train_x[:train_size], complex_train_y[:train_size]
     
-    ts_val_x, ts_val_y = ts_train_x[train_size:], ts_train_y[train_size:]
-    od_val_x, od_val_y = od_train_x[train_size:], od_train_y[train_size:]
-    com_valid_x, com_valid_y = complex_train_x[train_size:], complex_train_y[train_size:]
+    ts_val_x, ts_val_y = ts_train_x[val_window_start:], ts_train_y[val_window_start:]
+    od_val_x, od_val_y = od_train_x[val_window_start:], od_train_y[val_window_start:]
+    com_valid_x, com_valid_y = complex_train_x[val_window_start:], complex_train_y[val_window_start:]
 
     # Create a PyTorch Dataset
     train_dataset = TensorDataset(timeseries_train_x, origindestin_train_x, com_train_x, com_train_y)
@@ -323,17 +346,7 @@ def load_datasets(dataset, khop=0):
     # Topology Data
     graph_adjacency_matrix = torch.tensor(np.load(ADJ_DIR + ADJ_FILE), dtype=torch.float32)
     if khop > 0:
-        original_matrix = graph_adjacency_matrix
-        for hop in range(1, khop+1):
-            k_hop_matrix_result = k_hop_matrix(original_matrix, hop)
-            # continuous_value = linear_regression_fit(khop, hop)
-            continuous_value = exponential_regression_fit(khop, hop)
-            R_per_hop = continuous_value*(k_hop_matrix_result>0)
-            
-            # print(f'{hop}th hops: ')
-            # print(R_per_hop)
-            
-            graph_adjacency_matrix += continuous_value*((original_matrix==0) & (R_per_hop>0))        
+        graph_adjacency_matrix = _augment_k_hop_matrix(graph_adjacency_matrix, khop)
 
     # Node Feature TS Data
     ts_datasets  = sorted([f for f in os.listdir(f'{TS_DIR}') if os.path.isfile(os.path.join(f'{TS_DIR}', f))])
